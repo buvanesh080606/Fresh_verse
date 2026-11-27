@@ -23,7 +23,7 @@ const Onboard = () => {
 
   // Accommodation
   const [hostelId, setHostelId] = useState('');
-  const [busRouteId, setBusRouteId] = useState('');
+  const [busRouteId, setBusRouteId] = useState(() => sessionStorage.getItem('signup_bus_route_id') || '');
 
   const [hostels, setHostels] = useState([]);
   const [busRoutes, setBusRoutes] = useState([]);
@@ -73,6 +73,7 @@ const Onboard = () => {
     const res = await onboardStudent(payload);
     setSubmitting(false);
     if (res.success) {
+      sessionStorage.removeItem('signup_bus_route_id');
       navigate(user?.role === 'admin' ? '/admin/dashboard' : '/dashboard');
     } else {
       if (typeof res.error === 'object') {

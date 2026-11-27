@@ -1,7 +1,8 @@
 import os
 import json
 import re
-import google.generativeai as genai
+import base64
+import requests
 from django.conf import settings
 
 def parse_document_with_gemini(file_bytes, mime_type, filename):
@@ -78,25 +79,54 @@ def parse_document_with_gemini(file_bytes, mime_type, filename):
         return generate_mock_extracted_data(filename)
 
     try:
-        genai.configure(api_key=api_key)
-        model = genai.GenerativeModel(model_name='gemini-1.5-flash')
-        file_part = {"mime_type": mime_type, "data": file_bytes}
         prompt = (
-            f"Analyze this timetable document named '{filename}'. "
-            f"This is an Indian college timetable using a Day Order system (I-V). "
+            f"Analyze this document named '{filename}'. "
+            f"If it is a timetable, this is an Indian college timetable using a Day Order system (I-V). "
             f"Extract ALL slots including breaks and lunch. Use the subject code legend at the bottom to fill subject names and faculty names. "
             f"Follow the system instructions precisely:\n\n{system_instruction}"
         )
-        response = model.generate_content([file_part, prompt])
-        text = response.text.strip()
-        if text.startswith("```json"):
-            text = text[7:]
-        if text.startswith("```"):
-            text = text[3:]
-        if text.endswith("```"):
-            text = text[:-3]
-        text = text.strip()
-        return json.loads(text)
+
+        encoded_data = base64.b64encode(file_bytes).decode('utf-8')
+        payload = {
+            'contents': [
+                {
+                    'role': 'user',
+                    'parts': [
+                        {
+                            'inlineData': {
+                                'mimeType': mime_type or 'application/octet-stream',
+                                'data': encoded_data,
+                            }
+                        },
+                        {'text': prompt},
+                    ],
+                }
+            ],
+            'generationConfig': {
+                'responseMimeType': 'application/json',
+            },
+        }
+
+        last_err = None
+        for model_name in ('gemini-2.5-flash', 'gemini-2.0-flash'):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            resp = requests.post(url, params={'key': api_key}, json=payload, timeout=90)
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get('candidates') or []
+                if candidates:
+                    parts = candidates[0].get('content', {}).get('parts') or []
+                    text = ''.join(p.get('text', '') for p in parts).strip()
+                    if text.startswith("```json"):
+                        text = text[7:]
+                    if text.startswith("```"):
+                        text = text[3:]
+                    if text.endswith("```"):
+                        text = text[:-3]
+                    text = text.strip()
+                    return json.loads(text)
+            last_err = f"{model_name} HTTP {resp.status_code}: {resp.text[:300]}"
+        raise RuntimeError(last_err or 'Empty response from Gemini Vision API')
     except Exception as e:
         print(f"Gemini Vision Error: {e}", flush=True)
         mock_data = generate_mock_extracted_data(filename)

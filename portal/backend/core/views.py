@@ -22,12 +22,27 @@ class BaseCampusViewSet(viewsets.ModelViewSet):
         return [permission() for permission in permission_classes]
 
 class HostelViewSet(BaseCampusViewSet):
-    queryset = Hostel.objects.all()
+    queryset = Hostel.objects.all().order_by('type', 'name')
     serializer_class = HostelSerializer
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            return [permissions.AllowAny()]
+        return super().get_permissions()
 
 class BusRouteViewSet(BaseCampusViewSet):
     queryset = BusRoute.objects.all()
     serializer_class = BusRouteSerializer
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            return [permissions.AllowAny()]
+        return super().get_permissions()
+
+    def get_queryset(self):
+        routes = list(BusRoute.objects.all())
+        routes.sort(key=lambda r: (int(r.route_no) if str(r.route_no).isdigit() else 9999, str(r.route_no)))
+        return routes
 
 class CampusInfoViewSet(BaseCampusViewSet):
     queryset = CampusInfo.objects.all()

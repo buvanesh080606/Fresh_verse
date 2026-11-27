@@ -80,18 +80,22 @@ TEMPLATES = [
 WSGI_APPLICATION = 'freshverse.wsgi.application'
 
 # Database Setup
-# Priority: DATABASE_URL (Render PostgreSQL) > MySQL > SQLite (local dev fallback)
-DATABASE_URL = os.getenv('DATABASE_URL', '')
+# Priority: DATABASE_URL (NeonDB / PostgreSQL) > MySQL > SQLite (local dev fallback)
+DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
 
 if DATABASE_URL:
-    # Render PostgreSQL — parse the URL directly
+    # NeonDB / PostgreSQL — parse the URL directly
     import dj_database_url
+    db_config = dj_database_url.config(
+        default=DATABASE_URL,
+        conn_max_age=int(os.getenv('DB_CONN_MAX_AGE', '0' if '-pooler.' in DATABASE_URL else '600')),
+        conn_health_checks=True,
+        ssl_require='neon.tech' in DATABASE_URL or 'sslmode=require' in DATABASE_URL,
+    )
+    if '-pooler.' in DATABASE_URL:
+        db_config['DISABLE_SERVER_SIDE_CURSORS'] = True
     DATABASES = {
-        'default': dj_database_url.config(
-            default=DATABASE_URL,
-            conn_max_age=600,
-            conn_health_checks=True,
-        )
+        'default': db_config
     }
 else:
     DB_NAME = os.getenv('DB_NAME', 'freshverse_db')

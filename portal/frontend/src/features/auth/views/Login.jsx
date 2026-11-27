@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../../context/AuthContext';
 import GlassContainer from '../../../components/ui/GlassContainer';
-import { GraduationCap, Mail, Lock, Eye, EyeOff, User, ArrowRight, ShieldCheck, LogIn } from 'lucide-react';
+import { GraduationCap, Mail, Lock, Eye, EyeOff, User, ArrowRight, ShieldCheck, LogIn, Bus } from 'lucide-react';
 import api from '../../../utils/api';
 import FreshverseLogo from '../../../components/ui/FreshverseLogo';
 
@@ -17,6 +17,8 @@ const Login = () => {
 
   // Auth Configuration State
   const [googleClientId, setGoogleClientId] = useState('');
+  const [googleConfigLoaded, setGoogleConfigLoaded] = useState(false);
+  const googleCallbackRef = useRef(null);
 
   // Sign In
   const [siEmail, setSiEmail] = useState('');
@@ -28,76 +30,132 @@ const Login = () => {
   const [suLastName, setSuLastName] = useState('');
   const [suEmail, setSuEmail] = useState('');
   const [suRole, setSuRole] = useState('student');
+  const [suBusRouteId, setSuBusRouteId] = useState('');
+  const [busRoutes, setBusRoutes] = useState([]);
   const [suPass, setSuPass] = useState('');
   const [suConfirm, setSuConfirm] = useState('');
   const [suShowPass, setSuShowPass] = useState(false);
   const [suShowConfirm, setSuShowConfirm] = useState(false);
+  const [showEvalAccounts, setShowEvalAccounts] = useState(true);
 
-  // 1. Fetch Configuration on Mount
+  const EVAL_ACCOUNTS = [
+    { role: 'Student 1', email: 'student1@freshverse.in', pass: 'Fresh@123' },
+    { role: 'Student 2', email: 'student2@freshverse.in', pass: 'Fresh@123' },
+    { role: 'Admin', email: 'admin1@freshverse.in', pass: 'Fresh@123' },
+    { role: 'Superadmin 1', email: 'superadmin@freshverse.in', pass: 'Fresh@123' },
+    { role: 'Superadmin 2', email: 'superadmin2@freshverse.in', pass: 'Fresh@123' },
+  ];
+
+  const fillEvalAccount = (email, pass) => {
+    setTab('signin');
+    setError('');
+    setSiEmail(email);
+    setSiPass(pass);
+  };
+
+  // 1. Fetch Configuration & Available Transport Routes on Mount
   useEffect(() => {
     const fetchConfig = async () => {
       try {
-        const response = await api.get('auth/config/');
-        setGoogleClientId(response.data.google_client_id);
+        const [configRes, routesRes] = await Promise.allSettled([
+          api.get('auth/config/'),
+          api.get('core/bus-routes/'),
+        ]);
+        if (configRes.status === 'fulfilled') {
+          setGoogleClientId((configRes.value.data.google_client_id || '').trim());
+        }
+        if (routesRes.status === 'fulfilled' && Array.isArray(routesRes.value.data)) {
+          setBusRoutes(routesRes.value.data);
+        }
       } catch (err) {
         console.error('Error fetching auth config:', err);
+      } finally {
+        setGoogleConfigLoaded(true);
       }
     };
     fetchConfig();
   }, []);
 
-  // 2. Load Google Script & Initialize
+  // Keep latest Google OAuth response callback in a ref
+  googleCallbackRef.current = async (response) => {
+    if (!response?.credential) {
+      setError('Google did not return a valid credential. Please try again.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    redirect(await loginWithGoogle({ id_token: response.credential }));
+    setBusy(false);
+  };
+
   // 2. Load Google Script & Initialize
   useEffect(() => {
-    if (googleClientId) {
-      // Dynamically load Google GSI client library if not already present
-      if (!document.getElementById('google-gsi-client')) {
-        const script = document.createElement('script');
-        script.id = 'google-gsi-client';
-        script.src = 'https://accounts.google.com/gsi/client';
-        script.async = true;
-        script.defer = true;
-        document.body.appendChild(script);
+    if (!googleClientId) return;
+
+    let cancelled = false;
+    let retryTimer = null;
+    let resizeTimer = null;
+    let initialized = false;
+
+    const renderGoogleButton = () => {
+      if (cancelled) return;
+      if (!window.google?.accounts?.id) {
+        retryTimer = setTimeout(renderGoogleButton, 100);
+        return;
+      }
+      const btn = document.getElementById('googleRealBtn');
+      if (!btn) {
+        retryTimer = setTimeout(renderGoogleButton, 100);
+        return;
       }
 
-      let resizeTimer;
-      const initGoogle = () => {
-        if (window.google) {
-          const btn = document.getElementById('googleRealBtn');
-          if (btn) {
-            const containerWidth = btn.parentElement ? btn.parentElement.clientWidth : 380;
-            // Google GSI button width must be between 200 and 400 pixels
-            const btnWidth = Math.max(200, Math.min(380, containerWidth || (window.innerWidth - 64)));
+      if (!initialized) {
+        window.google.accounts.id.initialize({
+          client_id: googleClientId,
+          callback: (resp) => googleCallbackRef.current?.(resp),
+        });
+        initialized = true;
+      }
 
-            window.google.accounts.id.initialize({
-              client_id: googleClientId,
-              callback: handleRealGoogleResponse,
-            });
-            window.google.accounts.id.renderButton(
-              btn,
-              { theme: 'outline', size: 'large', width: btnWidth }
-            );
-          } else {
-            setTimeout(initGoogle, 100);
-          }
-        } else {
-          setTimeout(initGoogle, 100);
+      const containerWidth = btn.parentElement ? btn.parentElement.clientWidth : 380;
+      const btnWidth = Math.max(200, Math.min(380, containerWidth || (window.innerWidth - 64)));
+      btn.innerHTML = '';
+      window.google.accounts.id.renderButton(btn, {
+        theme: 'outline',
+        size: 'large',
+        width: btnWidth,
+      });
+    };
+
+    if (!document.getElementById('google-gsi-client')) {
+      const script = document.createElement('script');
+      script.id = 'google-gsi-client';
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = renderGoogleButton;
+      script.onerror = () => {
+        if (!cancelled) {
+          setError('Failed to load Google Sign-In script. Check your network connection or ad blocker.');
         }
       };
-
-      const handleResize = () => {
-        clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(() => {
-          initGoogle();
-        }, 150);
-      };
-
-      initGoogle();
-      window.addEventListener('resize', handleResize);
-      return () => {
-        window.removeEventListener('resize', handleResize);
-      };
+      document.body.appendChild(script);
+    } else {
+      renderGoogleButton();
     }
+
+    const handleResize = () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(renderGoogleButton, 150);
+    };
+
+    window.addEventListener('resize', handleResize);
+    return () => {
+      cancelled = true;
+      clearTimeout(retryTimer);
+      clearTimeout(resizeTimer);
+      window.removeEventListener('resize', handleResize);
+    };
   }, [googleClientId]);
 
   // Redirect authenticated users
@@ -128,17 +186,17 @@ const Login = () => {
     setError('');
     if (suPass.length < 6) { setError('Password must be at least 6 characters.'); return; }
     if (suPass !== suConfirm) { setError('Passwords do not match.'); return; }
+    if (suRole === 'student' && suBusRouteId) {
+      sessionStorage.setItem('signup_bus_route_id', suBusRouteId);
+    } else {
+      sessionStorage.removeItem('signup_bus_route_id');
+    }
     setBusy(true);
     redirect(await emailRegister({ email: suEmail, password: suPass, first_name: suFirstName, last_name: suLastName, role: suRole }));
     setBusy(false);
   };
 
-  // Production Google Authentication Flow (receives id_token)
-  const handleRealGoogleResponse = async (response) => {
-    setBusy(true); setError('');
-    redirect(await loginWithGoogle({ id_token: response.credential }));
-    setBusy(false);
-  };
+  // Google Sign-In response is handled via googleCallbackRef above
 
 
 
@@ -219,7 +277,13 @@ const Login = () => {
 
             {/* Official Google Button Container */}
             <div className="mb-5 flex justify-center min-h-[44px]">
-              <div id="googleRealBtn" className="w-full max-w-[380px]"></div>
+              {googleConfigLoaded && !googleClientId ? (
+                <div className="w-full max-w-[380px] p-2.5 text-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs font-medium">
+                  Google Sign-In is not configured (missing GOOGLE_CLIENT_ID on backend).
+                </div>
+              ) : (
+                <div id="googleRealBtn" className="w-full max-w-[380px]"></div>
+              )}
             </div>
 
             <div className="flex items-center my-4 text-[10px] uppercase text-brand-text/40 dark:text-brand-text-dark/40 font-black tracking-wider">
@@ -287,6 +351,29 @@ const Login = () => {
                   ))}
                 </div>
 
+                {/* Available Transport selector for students */}
+                {suRole === 'student' && (
+                  <div className="relative">
+                    <Bus className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-brand-text/40 pointer-events-none" />
+                    <select
+                      value={suBusRouteId}
+                      onChange={e => setSuBusRouteId(e.target.value)}
+                      className="w-full pl-10 pr-3 py-2.5 rounded-xl border border-brand-border dark:border-brand-border-dark/30 bg-white/80 dark:bg-brand-card-dark/80 text-sm text-brand-text dark:text-brand-text-dark outline-none focus:ring-2 focus:ring-accent/40 transition cursor-pointer"
+                    >
+                      <option value="">
+                        {busRoutes.length > 0
+                          ? `Available Transport (${busRoutes.length} Bus Routes) — Optional`
+                          : 'Private Transit (No Bus)'}
+                      </option>
+                      {busRoutes.map(route => (
+                        <option key={route.id} value={route.id}>
+                          Route {route.route_no}: {route.source} → {route.destination}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 <div className="relative">
                   <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-brand-text/40" />
                   <input type={suShowPass ? 'text' : 'password'} required placeholder="Password (min. 6 chars)"
@@ -322,6 +409,37 @@ const Login = () => {
                 </p>
               </form>
             )}
+
+            {/* Collapsible Demo / Evaluation Accounts Footer */}
+            <div className="mt-5 rounded-xl bg-brand-border/15 dark:bg-brand-border-dark/15 border border-brand-border/25 dark:border-brand-border-dark/25 px-3.5 py-2.5">
+              <button
+                type="button"
+                onClick={() => setShowEvalAccounts(prev => !prev)}
+                className="w-full flex items-center gap-1.5 text-left text-xs font-extrabold text-brand-text dark:text-brand-text-dark cursor-pointer select-none"
+              >
+                <span className="text-[10px] leading-none">{showEvalAccounts ? '▼' : '▶'}</span>
+                <span>Evaluation Accounts (Seeded)</span>
+              </button>
+
+              {showEvalAccounts && (
+                <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] leading-snug">
+                  {EVAL_ACCOUNTS.map(acc => (
+                    <button
+                      key={acc.email}
+                      type="button"
+                      onClick={() => fillEvalAccount(acc.email, acc.pass)}
+                      title="Click to autofill Sign In"
+                      className="text-left rounded-md px-1 py-0.5 -mx-1 hover:bg-accent/10 transition cursor-pointer"
+                    >
+                      <span className="font-bold text-brand-text dark:text-brand-text-dark">{acc.role}: </span>
+                      <span className="text-brand-text/75 dark:text-brand-text-dark/75 break-all">
+                        {acc.email} / {acc.pass}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </GlassContainer>
         </div>
       </div>

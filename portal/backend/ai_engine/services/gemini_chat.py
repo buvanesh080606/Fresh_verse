@@ -1,6 +1,6 @@
 import os
 import re
-import google.generativeai as genai
+import requests
 from django.conf import settings
 from datetime import datetime
 
@@ -217,20 +217,33 @@ def get_gemini_campus_response(query, user, chat_history=[]):
         return mock_gemini_response(query, db_context)
 
     try:
-        genai.configure(api_key=api_key)
-        
-        # Configure model
-        model = genai.GenerativeModel(
-            model_name='gemini-1.5-flash',
-            system_instruction=system_instruction
-        )
-        
-        # Build prompt
-        prompt = f"Student Question: {query}"
-        
-        # Call model
-        response = model.generate_content(prompt)
-        return response.text
+        contents = []
+        for msg in (chat_history or [])[-8:]:
+            role = 'model' if msg.get('role') in ('assistant', 'model', 'ai') else 'user'
+            text = (msg.get('content') or msg.get('text') or '').strip()
+            if text:
+                contents.append({'role': role, 'parts': [{'text': text}]})
+        contents.append({'role': 'user', 'parts': [{'text': f"Student Question: {query}"}]})
+
+        payload = {
+            'systemInstruction': {'parts': [{'text': system_instruction}]},
+            'contents': contents,
+        }
+
+        last_err = None
+        for model_name in ('gemini-2.5-flash', 'gemini-2.0-flash'):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            resp = requests.post(url, params={'key': api_key}, json=payload, timeout=30)
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get('candidates') or []
+                if candidates:
+                    parts = candidates[0].get('content', {}).get('parts') or []
+                    text = ''.join(p.get('text', '') for p in parts).strip()
+                    if text:
+                        return text
+            last_err = f"{model_name} HTTP {resp.status_code}: {resp.text[:200]}"
+        raise RuntimeError(last_err or 'Empty response from Gemini API')
     except Exception as e:
         print(f"Gemini Chat Error: {e}", flush=True)
         return mock_gemini_response(query, db_context)

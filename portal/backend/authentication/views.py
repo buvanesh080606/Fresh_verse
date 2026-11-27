@@ -148,36 +148,77 @@ class GoogleAuthView(APIView):
             return Response({'error': 'id_token is required'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Call Google tokeninfo endpoint
-        response = requests.get(f"https://oauth2.googleapis.com/tokeninfo?id_token={id_token}")
+        try:
+            response = requests.get(
+                "https://oauth2.googleapis.com/tokeninfo",
+                params={"id_token": id_token},
+                timeout=10,
+            )
+        except requests.RequestException as exc:
+            return Response(
+                {'error': f'Unable to reach Google authentication servers: {exc}'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
         if response.status_code != 200:
-            return Response({'error': 'Invalid Google Token'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Invalid or expired Google token.'}, status=status.HTTP_400_BAD_REQUEST)
 
         token_info = response.json()
-        
-        # Verify audience (client ID)
-        aud = token_info.get('aud')
-        if aud != settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_ID != 'mock-google-client-id.apps.googleusercontent.com':
-            # In some cases client id might need validation
-            pass
 
-        email = token_info.get('email')
-        first_name = token_info.get('given_name', '')
-        last_name = token_info.get('family_name', '')
+        # Verify audience (client ID) when GOOGLE_CLIENT_ID is configured
+        aud = token_info.get('aud')
+        configured_client_id = (settings.GOOGLE_CLIENT_ID or '').strip()
+        if (
+            configured_client_id
+            and configured_client_id != 'mock-google-client-id.apps.googleusercontent.com'
+            and aud != configured_client_id
+        ):
+            return Response(
+                {'error': 'Google token audience mismatch. Check GOOGLE_CLIENT_ID configuration.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        email_verified = token_info.get('email_verified')
+        if email_verified not in (True, 'true', 'True'):
+            return Response({'error': 'Google account email is not verified.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        email = (token_info.get('email') or '').strip().lower()
+        first_name = (token_info.get('given_name') or '').strip()
+        last_name = (token_info.get('family_name') or '').strip()
         google_id = token_info.get('sub')
 
         if not email:
-            return Response({'error': 'Google account must share email address'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Google account must share email address.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        user, created = User.objects.get_or_create(
-            email=email,
-            defaults={
-                'first_name': first_name,
-                'last_name': last_name,
-                'google_id': google_id,
-                'role': 'student',  # Default role is student
-                'is_active': True
-            }
-        )
+        # Look up case-insensitively to avoid duplicate accounts on PostgreSQL/NeonDB
+        user = User.objects.filter(email__iexact=email).first()
+        created = False
+        if user is None:
+            user = User.objects.create(
+                username=email,
+                email=email,
+                first_name=first_name,
+                last_name=last_name,
+                google_id=google_id,
+                role='student',
+                is_active=True,
+            )
+            created = True
+        else:
+            if not user.is_active:
+                return Response({'error': 'This account has been disabled.'}, status=status.HTTP_403_FORBIDDEN)
+            fields_to_update = []
+            if google_id and not user.google_id and not User.objects.filter(google_id=google_id).exclude(pk=user.pk).exists():
+                user.google_id = google_id
+                fields_to_update.append('google_id')
+            if first_name and not user.first_name:
+                user.first_name = first_name
+                fields_to_update.append('first_name')
+            if last_name and not user.last_name:
+                user.last_name = last_name
+                fields_to_update.append('last_name')
+            if fields_to_update:
+                user.save(update_fields=fields_to_update)
 
         if created:
             notify_superadmin_new_registration(user)
@@ -561,7 +602,7 @@ class ToggleSuperadminView(APIView):
         target_user.save()
         
         status_str = 'promoted to superadmin' if target_user.is_superadmin else 'demoted from superadmin'
-        notify_original_superadmin(current_user, f"{status_str} status", target=target_user)
+        notify_original_superadmin(request.user, f"{status_str} status", target=target_user)
         
         return Response({
             'message': f'Administrator {target_user.email} has been successfully {status_str}.',
